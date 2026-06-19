@@ -1,0 +1,9 @@
+.env
+*.local
+node_modules/
+.DS_Store
+/tmp/
+credentials.json
+docs/samples/*.pdf
+docs/samples/*.png
+docs/samples/*.jpg
