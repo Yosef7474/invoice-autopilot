@@ -7,3 +7,6 @@ credentials.json
 docs/samples/*.pdf
 docs/samples/*.png
 docs/samples/*.jpg
+docs/
+.mcp.json
+.claude/
