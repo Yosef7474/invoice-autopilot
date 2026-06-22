@@ -10,3 +10,5 @@ docs/samples/*.jpg
 docs/
 .mcp.json
 .claude/
+.CLAUDE.md
+.README.md
