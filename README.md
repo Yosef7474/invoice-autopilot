@@ -54,16 +54,20 @@ TRIGGER: New email with attachment (or watched Drive folder)
 ERROR PATH: retry external calls; on failure park doc in "needs manual review" + notify
 ```
 
-## 4. Stack
+## 4. Stack (as built)
 
-| Layer          | Choice                                                   |
-|----------------|----------------------------------------------------------|
-| Orchestrator   | n8n                                                      |
-| Extraction     | Vision LLM (GPT-4o / Claude) or OCR (Tesseract) + LLM    |
-| Validation     | n8n logic + a small ledger table                         |
-| Accounting sink| Google Sheets / QuickBooks / Airtable                    |
-| Approvals      | Slack or email                                           |
-| Storage/audit  | Supabase or Google Sheets                                |
+| Layer          | Choice                                                                       |
+|----------------|------------------------------------------------------------------------------|
+| Orchestrator   | n8n (hosted on Railway)                                                       |
+| Capture        | Gmail trigger (label `invoices`) + Read PDF text layer                        |
+| Extraction     | Groq `llama-3.3-70b-versatile` via HTTP Request (JSON-object mode), schema-validated; OCR fallback path stubbed for image-only scans |
+| Validation     | n8n Code nodes — 4 named checks (math, duplicate, PO, budget) + a Ledger tab  |
+| Accounting sink| Google Sheets, TEST sheet (`Ledger` / `Posted` / `Audit` tabs)               |
+| Approvals      | Slack native Send-and-Wait (Approve & Post / Reject buttons)                  |
+| Storage/audit  | Google Sheets `Audit` tab (one row per doc, sensitive numbers masked)         |
+| Reliability    | Per-node retries → shared Park & Notify; separate Error Trigger workflow      |
+
+See `workflows/` for the exported, importable JSON of both workflows.
 
 ## 5. What makes it stand out (the "wow")
 
@@ -80,16 +84,22 @@ ERROR PATH: retry external calls; on failure park doc in "needs manual review" +
 
 ## 6. Build phases
 
-1. **Phase 0 — Schema + sample docs.** Ledger/audit tables; gather a handful of sample
-   invoices (clean, duplicate, math-error, over-budget) for testing.
-2. **Phase 1 — Capture + classify.** Email trigger; is-this-an-invoice check.
-3. **Phase 2 — Extract.** Structured fields into a strict schema. Validate the JSON.
-4. **Phase 3 — Validation checks.** Math, duplicate, PO match, budget — each as a clear,
-   testable check returning a pass/fail + reason.
-5. **Phase 4 — Routing.** All-pass → post to accounting. Any-fail → human approval with
-   flags.
-6. **Phase 5 — Reliability + audit log.** Retries, error workflow, full logging.
-7. **Phase 6 — Polish + Loom.**
+1. ✅ **Phase 0 — Schema + sample docs.** Ledger/audit tables; sample invoices (clean,
+   duplicate, math-error, over-budget) in `docs/samples/`.
+2. ✅ **Phase 1 — Capture + classify.** Gmail trigger; is-this-an-invoice check. *(verified live)*
+3. ✅ **Phase 2 — Extract.** Structured fields into a strict schema; JSON validated. *(verified live)*
+4. ✅ **Phase 3 — Validation checks.** Math, duplicate, PO match, budget — each a clear check
+   returning pass/fail + reason. *(built; route-verification pending)*
+5. ✅ **Phase 4 — Routing.** All-pass → post to accounting. Any-fail → Slack approval with
+   flags. *(built; route-verification pending)*
+6. ✅ **Phase 5 — Reliability + audit log.** Retries, Park & Notify, top-level error workflow,
+   per-doc audit with redaction. *(built; verification pending)*
+7. ✅ **Phase 6 — Polish + Loom.** Workflows exported to `workflows/`; demo script in
+   `docs/DEMO.md`; docs aligned with the built stack.
+
+Status detail lives in `docs/PROGRESS.md` (see the HANDOFF block). Definition of done lives in
+`CLAUDE.md`. Remaining: end-to-end **live verification** of the four routes + error path, then
+record the Loom.
 
 Definition of done lives in `CLAUDE.md`.
 

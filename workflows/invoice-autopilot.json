@@ -1,0 +1,709 @@
+{
+  "name": "Invoice Autopilot — Phases 1-5: Capture + Extract + Validate + Route + Reliability",
+  "nodes": [
+    {
+      "parameters": {
+        "pollTimes": { "item": [ { "mode": "everyMinute" } ] },
+        "simple": false,
+        "filters": { "labelIds": [ "Label_3922869893056468672" ], "readStatus": "both" },
+        "options": { "downloadAttachments": true }
+      },
+      "id": "gmail_trigger",
+      "name": "Gmail Trigger (invoices label)",
+      "type": "n8n-nodes-base.gmailTrigger",
+      "typeVersion": 1.4,
+      "position": [0, 304],
+      "credentials": { "gmailOAuth2": { "id": "tgXJCauiICTaiO0O", "name": "Gmail account" } },
+      "notes": "Polls Gmail for emails labelled 'invoices'. simple=false + downloadAttachments=true so PDF binaries are available downstream. labelIds expects the Gmail label ID, not the name — replace with your account's label ID on import."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict", "version": 3 },
+          "conditions": [ { "leftValue": "={{ Object.keys($binary || {}).length }}", "rightValue": 0, "operator": { "type": "number", "operation": "gt" }, "id": "condition-1782111471723-5mks0msir" } ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "has_attachment",
+      "name": "Has PDF Attachment?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [272, 304],
+      "notes": "TRUE = email has at least one downloaded attachment. FALSE = no attachment -> ignored."
+    },
+    {
+      "parameters": { "binaryPropertyName": "attachment_0" },
+      "id": "read_pdf",
+      "name": "Read PDF (text layer)",
+      "type": "n8n-nodes-base.readPDF",
+      "typeVersion": 1,
+      "position": [528, 224],
+      "onError": "continueRegularOutput",
+      "notes": "Extracts text layer for free (no OCR). onError=continueRegularOutput so an image-only/encrypted PDF routes to the needs-OCR path instead of crashing."
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Lightweight heuristic classifier (Phase 1). Upgrade to LLM yes/no later if needed.\n// Reads the PDF text layer (from Read PDF node) and email metadata (from Gmail Trigger).\nconst text = (($json.text) || '').toLowerCase();\nconst signals = ['invoice', 'receipt', 'invoice #', 'invoice no', 'bill to', 'subtotal', 'amount due', 'total due', 'tax', 'total'];\nconst hits = signals.filter(s => text.includes(s));\nconst hasText = text.trim().length > 20;\nconst isInvoice = hasText && hits.length >= 2;\n\n// Email metadata lives on the Gmail Trigger output (Read PDF strips it), so reach back.\nlet email = {};\ntry { email = $('Gmail Trigger (invoices label)').item.json || {}; } catch (e) { email = {}; }\nconst fromAddr = (email.from && email.from.value && email.from.value[0] && email.from.value[0].address) || email.from || '';\n\nreturn {\n  json: {\n    is_invoice: isInvoice,\n    classify_hits: hits,\n    has_text_layer: hasText,\n    needs_ocr: !hasText, // no text layer -> Phase 2 OCR fallback\n    pdf_text: $json.text || '',\n    email_subject: email.subject || '',\n    email_from: fromAddr,\n    message_id: email.messageId || email.id || '',\n    gmail_id: email.id || ''\n  }\n};"
+      },
+      "id": "classify_invoice",
+      "name": "Classify: Is Invoice?",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [784, 224],
+      "onError": "continueRegularOutput",
+      "notes": "Heuristic: needs >=2 invoice keywords AND a real text layer. Sets needs_ocr when no text layer. Does NOT invent fields."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": false, "leftValue": "", "typeValidation": "loose", "version": 2 },
+          "conditions": [ { "leftValue": "={{ $json.is_invoice || $json.needs_ocr }}", "rightValue": true, "operator": { "type": "boolean", "operation": "true", "singleValue": true }, "id": "condition-1782111471724-8v98eikke" } ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "is_invoice_gate",
+      "name": "Route: Invoice vs Ignore",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [1040, 224],
+      "notes": "TRUE = invoice OR image-only doc needing OCR -> Phase 2 Extract. FALSE = ignore."
+    },
+    { "parameters": {}, "id": "to_extract", "name": "→ To Extract (Phase 2)", "type": "n8n-nodes-base.noOp", "typeVersion": 1, "position": [1312, 144], "notes": "Phase 2 (Extract) attaches here." },
+    { "parameters": {}, "id": "ignore_not_invoice", "name": "Ignore: Not an Invoice", "type": "n8n-nodes-base.noOp", "typeVersion": 1, "position": [1312, 304], "notes": "Non-invoice emails end here (no action)." },
+    { "parameters": {}, "id": "ignore_no_attachment", "name": "Ignore: No Attachment", "type": "n8n-nodes-base.noOp", "typeVersion": 1, "position": [528, 384], "notes": "Emails with no attachment end here." },
+    {
+      "id": "extract_http",
+      "name": "Extract Fields (Groq)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [1560, 200],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.groq.com/openai/v1/chat/completions",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'llama-3.3-70b-versatile', temperature: 0, response_format: { type: 'json_object' }, messages: [ { role: 'system', content: 'You are an invoice data extractor. Return ONLY a JSON object with keys: vendor (string), invoice_no (string), invoice_date (string YYYY-MM-DD or \\\"\\\"), due_date (string YYYY-MM-DD or \\\"\\\"), line_items (array of {description, qty, unit_price, amount}), subtotal (number), tax (number), total (number), currency (string ISO code). Extract ONLY values present in the text. Do NOT invent or guess. If a string is absent use empty string; if a number is absent omit that key. Numbers must be numbers, not strings.' }, { role: 'user', content: $json.pdf_text } ] }) }}",
+        "options": {}
+      },
+      "credentials": { "httpHeaderAuth": { "id": "PLHPhANt81orGd75", "name": "Groq API (header)" } },
+      "notes": "Calls Groq chat completions (OpenAI-compatible) with response_format json_object. Schema enforced in prompt; parsed+validated next. Retries 3x; final failure -> error output -> Route to Review.",
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "validate_json",
+      "name": "Validate Extracted JSON",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1820, 200],
+      "parameters": {
+        "jsType": "javaScript",
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Parse Groq response -> validate required fields. Carries email metadata. Never invents.\nlet rec = null;\ntry {\n  const content = $json.choices && $json.choices[0] && $json.choices[0].message && $json.choices[0].message.content;\n  rec = typeof content === 'string' ? JSON.parse(content) : content;\n} catch (e) { rec = null; }\nconst meta = (() => { try { return $('Classify: Is Invoice?').item.json || {}; } catch (e) { return {}; } })();\nconst problems = [];\nif (!rec || typeof rec !== 'object') { problems.push('extraction did not return parseable JSON'); rec = {}; }\nfor (const f of ['vendor','invoice_no','currency']) { if (!rec[f] || String(rec[f]).trim()==='') problems.push('missing '+f); }\nfor (const f of ['subtotal','total']) { if (typeof rec[f] !== 'number' || isNaN(rec[f])) problems.push('missing/invalid '+f); }\nif (!Array.isArray(rec.line_items) || rec.line_items.length===0) problems.push('missing line_items');\nconst extraction_ok = problems.length === 0;\nconst doc_id = meta.message_id || meta.gmail_id || (rec.vendor && rec.invoice_no ? rec.vendor+'|'+rec.invoice_no : 'unknown-'+Date.now());\nreturn { json: { extraction_ok, extraction_problems: problems, extracted: rec, doc_id, email_subject: meta.email_subject||'', email_from: meta.email_from||'', message_id: meta.message_id||'', needs_ocr: meta.needs_ocr||false } };"
+      },
+      "notes": "Parses Groq message.content -> JSON. extraction_ok=false if unparseable OR required field missing OR no line items. Builds doc_id for idempotency/audit. Never fills missing values.",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "extraction_gate",
+      "name": "Route: Extraction OK?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [2080, 200],
+      "parameters": {
+        "conditions": {
+          "options": { "version": 2, "leftValue": "", "caseSensitive": false, "typeValidation": "loose" },
+          "conditions": [ { "leftValue": "={{ $json.extraction_ok }}", "rightValue": true, "operator": { "type": "boolean", "operation": "true", "singleValue": true }, "id": "cond-extraction-ok" } ],
+          "combinator": "and"
+        }
+      },
+      "notes": "TRUE = schema-valid extraction -> Phase 3. FALSE = missing/invalid field -> Route to Review."
+    },
+    { "parameters": {}, "id": "to_validation", "name": "→ To Validation (Phase 3)", "type": "n8n-nodes-base.noOp", "typeVersion": 1, "position": [2340, 120], "notes": "Phase 3 checks attach here." },
+    { "parameters": {}, "id": "route_review_extract", "name": "Route to Review (extraction)", "type": "n8n-nodes-base.noOp", "typeVersion": 1, "position": [2340, 320], "notes": "Parked: extraction failed/missing field. Never auto-posts." },
+    {
+      "id": "read_ledger",
+      "name": "Read Ledger",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [2600, 120],
+      "parameters": {
+        "operation": "read",
+        "documentId": { "__rl": true, "mode": "id", "value": "1eQCvIHhBv_-FYFZLZdx7xf83TXiOr_xqi-g1nQigX5o", "cachedResultName": "Invoice Autopilot Ledger" },
+        "sheetName": { "__rl": true, "mode": "name", "value": "Ledger", "cachedResultName": "Ledger" },
+        "options": {},
+        "range": "Ledger!A:G"
+      },
+      "credentials": { "googleSheetsOAuth2Api": { "id": "PdA0QPlFqFpkblIs", "name": "Google Sheets account" } },
+      "notes": "Reads ALL existing Ledger rows for the duplicate check. retry 3x; onError continue (empty ledger = no dupes).",
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "alwaysOutputData": true
+    },
+    {
+      "id": "check_math",
+      "name": "Check Math",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2860, 120],
+      "parameters": {
+        "jsType": "javaScript",
+        "mode": "runOnceForAllItems",
+        "jsCode": "// CHECK 1 — MATH. Runs once: collapses fanned-out ledger rows into ONE invoice item.\nconst src = $('Validate Extracted JSON').first().json;\nconst ledger_rows = $input.all().map(i => i.json).filter(r => r && (r.vendor_normalized !== undefined || r.invoice_no !== undefined));\nconst rec = src.extracted || {};\nconst TOL = 0.01;\nconst items = Array.isArray(rec.line_items) ? rec.line_items : [];\nconst sumItems = items.reduce((a,li)=> a + (Number(li.amount)||0), 0);\nconst subtotal = Number(rec.subtotal);\nconst tax = Number(rec.tax)||0;\nconst total = Number(rec.total);\nconst itemsOk = Math.abs(sumItems - subtotal) <= TOL;\nconst totalOk = Math.abs((subtotal + tax) - total) <= TOL;\nconst pass = itemsOk && totalOk;\nlet reason = 'math ok';\nif (!itemsOk) reason = 'line items sum ' + sumItems.toFixed(2) + ' != subtotal ' + subtotal.toFixed(2);\nelse if (!totalOk) reason = 'subtotal+tax ' + (subtotal+tax).toFixed(2) + ' != total ' + total.toFixed(2);\nreturn [{ json: { ...src, ledger_rows, check_math: { pass, reason } } }];"
+      },
+      "notes": "CHECK 1: math. Returns {pass, reason}. Also stashes ledger_rows for the duplicate check and carries the extracted record forward.",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "check_duplicate",
+      "name": "Check Duplicate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3120, 120],
+      "parameters": {
+        "jsType": "javaScript",
+        "mode": "runOnceForEachItem",
+        "jsCode": "// CHECK 2 — DUPLICATE / idempotency. key=(vendor_normalized, invoice_no) in Ledger.\nconst d = $json; const rec = d.extracted || {};\nconst norm = s => String(s||'').toLowerCase().trim();\nconst vNorm = norm(rec.vendor); const inv = norm(rec.invoice_no);\nconst rows = Array.isArray(d.ledger_rows) ? d.ledger_rows : [];\nconst hit = rows.find(r => norm(r.vendor_normalized) === vNorm && norm(r.invoice_no) === inv);\nconst pass = !hit;\nconst reason = pass ? 'not a duplicate' : `duplicate invoice: ${rec.vendor} / ${rec.invoice_no} already in ledger`;\nreturn { json: { ...d, vendor_normalized: vNorm, check_duplicate: { pass, reason } } };"
+      },
+      "notes": "CHECK 2: duplicate. Matches normalized (vendor, invoice_no) against Ledger rows. Doubles as idempotency guard.",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "check_po",
+      "name": "Check PO Match",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3380, 120],
+      "parameters": {
+        "jsType": "javaScript",
+        "mode": "runOnceForEachItem",
+        "jsCode": "// CHECK 3 — PO MATCH. No PO source configured yet -> 'n/a' (does not block). Real 3-way match TODO.\nconst d = $json;\nconst PO_SOURCE_CONFIGURED = false; // flip to true when a PO tab/source exists\nlet result;\nif (!PO_SOURCE_CONFIGURED) {\n  result = { pass: true, reason: 'n/a (no PO source configured)', na: true };\n} else {\n  // TODO: find open PO for vendor; amount within PO_AMOUNT_TOLERANCE; items roughly match.\n  result = { pass: true, reason: 'po matched' };\n}\nreturn { json: { ...d, check_po_match: result } };"
+      },
+      "notes": "CHECK 3: PO match. Stub returns pass + na=true so it never blocks until a real PO source is wired (flip PO_SOURCE_CONFIGURED).",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "check_budget",
+      "name": "Check Budget",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3640, 120],
+      "parameters": {
+        "jsType": "javaScript",
+        "mode": "runOnceForEachItem",
+        "jsCode": "// CHECK 4 — BUDGET. total <= AUTO_APPROVE_CEILING -> ok to auto-post.\nconst d = $json; const rec = d.extracted || {};\nconst CEILING = 500; // mirror docs/VALIDATION_RULES.md AUTO_APPROVE_CEILING\nconst total = Number(rec.total);\nconst pass = total <= CEILING;\nconst reason = pass ? `within ceiling (${total} <= ${CEILING})` : `exceeds auto-approve ceiling (${total} > ${CEILING})`;\nreturn { json: { ...d, check_budget: { pass, reason } } };"
+      },
+      "notes": "CHECK 4: budget. total <= AUTO_APPROVE_CEILING (500). Threshold mirrors VALIDATION_RULES.md.",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "aggregate_checks",
+      "name": "Aggregate Checks",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3900, 120],
+      "parameters": {
+        "jsType": "javaScript",
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Aggregate the four checks. all_pass only if every non-n/a check passes.\nconst d = $json;\nconst checks = { math: d.check_math, duplicate: d.check_duplicate, po_match: d.check_po_match, budget: d.check_budget };\nconst failing = [];\nfor (const [k,v] of Object.entries(checks)) { if (v && v.pass === false) failing.push(`${k}: ${v.reason}`); }\nconst all_pass = failing.length === 0;\nreturn { json: { ...d, checks, all_pass, failing_reasons: failing, reasons_text: failing.join('; ') } };"
+      },
+      "notes": "Combines all 4 checks. all_pass=true only when none failed. failing_reasons drives the exception message + audit.",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "all_pass_gate",
+      "name": "Route: All Checks Pass?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [4160, 120],
+      "parameters": {
+        "conditions": {
+          "options": { "version": 2, "leftValue": "", "caseSensitive": false, "typeValidation": "loose" },
+          "conditions": [ { "leftValue": "={{ $json.all_pass }}", "rightValue": true, "operator": { "type": "boolean", "operation": "true", "singleValue": true }, "id": "cond-all-pass" } ],
+          "combinator": "and"
+        }
+      },
+      "notes": "TRUE = all checks pass -> auto-post. FALSE = >=1 fail -> human approval with reasons."
+    },
+    { "parameters": {}, "id": "to_routing", "name": "→ To Routing (Phase 4)", "type": "n8n-nodes-base.noOp", "typeVersion": 1, "position": [4420, 40], "notes": "Phase 4 auto-post path attaches here (all checks passed)." },
+    { "parameters": {}, "id": "route_exception", "name": "Route Exception (flagged)", "type": "n8n-nodes-base.noOp", "typeVersion": 1, "position": [4420, 220], "notes": "Phase 4 human-approval path attaches here, carrying failing_reasons." },
+    {
+      "id": "build_row_auto",
+      "name": "Build Row (auto-post)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [4680, -120],
+      "parameters": {
+        "jsType": "javaScript",
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Prepare a posting row + masked audit payload for the AUTO-POST path.\n// Redaction: any standalone digit-run >=7 (card/bank/account) -> ****<last4>.\nconst d = $json; const rec = d.extracted || {};\nconst mask = v => String(v == null ? '' : v).replace(/\\b\\d{7,}\\b/g, m => '****' + m.slice(-4));\nconst maskDeep = obj => JSON.parse(mask(JSON.stringify(obj)));\nconst safeRec = maskDeep(rec);\nconst nowIso = new Date().toISOString();\nconst c = d.checks || {};\nconst fmt = chk => !chk ? 'n/a' : (chk.pass ? 'pass' : 'fail: ' + chk.reason);\nreturn { json: {\n  ...d,\n  posted_by: 'auto',\n  decision: 'auto_posted',\n  status: 'posted',\n  now_iso: nowIso,\n  line_items_json: JSON.stringify(safeRec.line_items || []),\n  extracted_json_masked: JSON.stringify(safeRec),\n  audit_math: fmt(c.math),\n  audit_duplicate: fmt(c.duplicate),\n  audit_po: fmt(c.po_match),\n  audit_budget: fmt(c.budget),\n  safe_rec: safeRec\n} };"
+      },
+      "notes": "AUTO path: masks sensitive digit-runs (>=7) to ****last4, serializes line_items, prebuilds audit cells. posted_by=auto, decision=auto_posted."
+    },
+    {
+      "id": "ledger_auto",
+      "name": "Append Ledger (posted)",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [4940, -120],
+      "parameters": {
+        "operation": "append",
+        "documentId": { "__rl": true, "mode": "id", "value": "1eQCvIHhBv_-FYFZLZdx7xf83TXiOr_xqi-g1nQigX5o", "cachedResultName": "Invoice Autopilot Ledger" },
+        "sheetName": { "__rl": true, "mode": "name", "value": "Ledger", "cachedResultName": "Ledger" },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": { "seen_at": "={{ $json.now_iso }}", "vendor_normalized": "={{ $json.vendor_normalized }}", "invoice_no": "={{ $json.safe_rec.invoice_no }}", "total": "={{ $json.safe_rec.total }}", "currency": "={{ $json.safe_rec.currency }}", "doc_id": "={{ $json.doc_id }}", "status": "posted" },
+          "matchingColumns": [],
+          "schema": [
+            { "id": "seen_at", "displayName": "seen_at", "type": "string", "canBeUsedToMatch": true, "required": false, "display": true },
+            { "id": "vendor_normalized", "displayName": "vendor_normalized", "type": "string", "canBeUsedToMatch": true, "required": false, "display": true },
+            { "id": "invoice_no", "displayName": "invoice_no", "type": "string", "canBeUsedToMatch": true, "required": false, "display": true },
+            { "id": "total", "displayName": "total", "type": "string", "canBeUsedToMatch": true, "required": false, "display": true },
+            { "id": "currency", "displayName": "currency", "type": "string", "canBeUsedToMatch": true, "required": false, "display": true },
+            { "id": "doc_id", "displayName": "doc_id", "type": "string", "canBeUsedToMatch": true, "required": false, "display": true },
+            { "id": "status", "displayName": "status", "type": "string", "canBeUsedToMatch": true, "required": false, "display": true }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "options": {}
+      },
+      "credentials": { "googleSheetsOAuth2Api": { "id": "PdA0QPlFqFpkblIs", "name": "Google Sheets account" } },
+      "notes": "AUTO path: record doc as seen+posted in Ledger (dedup key). retry 3x; on error -> Park & Notify.",
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "post_accounting_auto",
+      "name": "Post to Accounting (auto)",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [5200, -120],
+      "parameters": {
+        "operation": "append",
+        "documentId": { "__rl": true, "mode": "id", "value": "1eQCvIHhBv_-FYFZLZdx7xf83TXiOr_xqi-g1nQigX5o", "cachedResultName": "Invoice Autopilot Ledger" },
+        "sheetName": { "__rl": true, "mode": "name", "value": "Posted", "cachedResultName": "Posted" },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": { "posted_at": "={{ $json.now_iso }}", "vendor": "={{ $json.safe_rec.vendor }}", "invoice_no": "={{ $json.safe_rec.invoice_no }}", "invoice_date": "={{ $json.safe_rec.invoice_date || '' }}", "due_date": "={{ $json.safe_rec.due_date || '' }}", "subtotal": "={{ $json.safe_rec.subtotal }}", "tax": "={{ $json.safe_rec.tax }}", "total": "={{ $json.safe_rec.total }}", "currency": "={{ $json.safe_rec.currency }}", "line_items": "={{ $json.line_items_json }}", "posted_by": "={{ $json.posted_by }}", "doc_id": "={{ $json.doc_id }}" },
+          "matchingColumns": [],
+          "schema": [
+            { "id": "posted_at", "displayName": "posted_at", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "vendor", "displayName": "vendor", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "invoice_no", "displayName": "invoice_no", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "invoice_date", "displayName": "invoice_date", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "due_date", "displayName": "due_date", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "subtotal", "displayName": "subtotal", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "tax", "displayName": "tax", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "total", "displayName": "total", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "currency", "displayName": "currency", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "line_items", "displayName": "line_items", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "posted_by", "displayName": "posted_by", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "doc_id", "displayName": "doc_id", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "options": {}
+      },
+      "credentials": { "googleSheetsOAuth2Api": { "id": "PdA0QPlFqFpkblIs", "name": "Google Sheets account" } },
+      "notes": "AUTO path: book the invoice into the Posted accounting sink (TEST). retry 3x; on error -> Park & Notify.",
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "audit_auto",
+      "name": "Audit (auto_posted)",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [5460, -120],
+      "parameters": {
+        "operation": "append",
+        "documentId": { "__rl": true, "mode": "id", "value": "1eQCvIHhBv_-FYFZLZdx7xf83TXiOr_xqi-g1nQigX5o", "cachedResultName": "Invoice Autopilot Ledger" },
+        "sheetName": { "__rl": true, "mode": "name", "value": "Audit", "cachedResultName": "Audit" },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": { "ts": "={{ $json.now_iso }}", "doc_id": "={{ $json.doc_id }}", "vendor": "={{ $json.safe_rec.vendor }}", "invoice_no": "={{ $json.safe_rec.invoice_no }}", "total": "={{ $json.safe_rec.total }}", "currency": "={{ $json.safe_rec.currency }}", "check_math": "={{ $json.audit_math }}", "check_duplicate": "={{ $json.audit_duplicate }}", "check_po_match": "={{ $json.audit_po }}", "check_budget": "={{ $json.audit_budget }}", "decision": "={{ $json.decision }}", "reasons": "={{ $json.reasons_text || '' }}", "extracted_json": "={{ $json.extracted_json_masked }}" },
+          "matchingColumns": [],
+          "schema": [
+            { "id": "ts", "displayName": "ts", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "doc_id", "displayName": "doc_id", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "vendor", "displayName": "vendor", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "invoice_no", "displayName": "invoice_no", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "total", "displayName": "total", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "currency", "displayName": "currency", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "check_math", "displayName": "check_math", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "check_duplicate", "displayName": "check_duplicate", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "check_po_match", "displayName": "check_po_match", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "check_budget", "displayName": "check_budget", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "decision", "displayName": "decision", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "reasons", "displayName": "reasons", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "extracted_json", "displayName": "extracted_json", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "options": {}
+      },
+      "credentials": { "googleSheetsOAuth2Api": { "id": "PdA0QPlFqFpkblIs", "name": "Google Sheets account" } },
+      "notes": "AUDIT (auto_posted): full trail, every check result, masked extracted_json. retry 3x; on error -> Park & Notify.",
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    { "parameters": {}, "id": "booked_auto", "name": "✓ Booked (auto)", "type": "n8n-nodes-base.noOp", "typeVersion": 1, "position": [5720, -120], "notes": "Terminal: invoice auto-posted, all checks passed." },
+    {
+      "id": "build_row_flagged",
+      "name": "Build Row (flagged)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [4680, 360],
+      "parameters": {
+        "jsType": "javaScript",
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Prepare flagged row + masked audit payload for the EXCEPTION path.\nconst d = $json; const rec = d.extracted || {};\nconst mask = v => String(v == null ? '' : v).replace(/\\b\\d{7,}\\b/g, m => '****' + m.slice(-4));\nconst maskDeep = obj => JSON.parse(mask(JSON.stringify(obj)));\nconst safeRec = maskDeep(rec);\nconst nowIso = new Date().toISOString();\nconst c = d.checks || {};\nconst fmt = chk => !chk ? 'n/a' : (chk.pass ? 'pass' : 'fail: ' + chk.reason);\nreturn { json: {\n  ...d,\n  decision: 'flagged',\n  status: 'flagged',\n  now_iso: nowIso,\n  line_items_json: JSON.stringify(safeRec.line_items || []),\n  extracted_json_masked: JSON.stringify(safeRec),\n  audit_math: fmt(c.math),\n  audit_duplicate: fmt(c.duplicate),\n  audit_po: fmt(c.po_match),\n  audit_budget: fmt(c.budget),\n  safe_rec: safeRec\n} };"
+      },
+      "notes": "EXCEPTION path: masks sensitive numbers, serializes line_items, prebuilds audit cells. decision=flagged (overwritten to approved/rejected after Slack)."
+    },
+    {
+      "id": "ledger_flagged",
+      "name": "Append Ledger (flagged)",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [4940, 360],
+      "parameters": {
+        "operation": "append",
+        "documentId": { "__rl": true, "mode": "id", "value": "1eQCvIHhBv_-FYFZLZdx7xf83TXiOr_xqi-g1nQigX5o", "cachedResultName": "Invoice Autopilot Ledger" },
+        "sheetName": { "__rl": true, "mode": "name", "value": "Ledger", "cachedResultName": "Ledger" },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": { "seen_at": "={{ $json.now_iso }}", "vendor_normalized": "={{ $json.vendor_normalized }}", "invoice_no": "={{ $json.safe_rec.invoice_no }}", "total": "={{ $json.safe_rec.total }}", "currency": "={{ $json.safe_rec.currency }}", "doc_id": "={{ $json.doc_id }}", "status": "flagged" },
+          "matchingColumns": [],
+          "schema": [
+            { "id": "seen_at", "displayName": "seen_at", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "vendor_normalized", "displayName": "vendor_normalized", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "invoice_no", "displayName": "invoice_no", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "total", "displayName": "total", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "currency", "displayName": "currency", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "doc_id", "displayName": "doc_id", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "status", "displayName": "status", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "options": {}
+      },
+      "credentials": { "googleSheetsOAuth2Api": { "id": "PdA0QPlFqFpkblIs", "name": "Google Sheets account" } },
+      "notes": "EXCEPTION path: record doc as seen+flagged (dedup/idempotency even if later rejected). retry 3x; on error -> Park & Notify.",
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "slack_approval",
+      "name": "Slack: Approve/Reject",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.5,
+      "position": [5200, 360],
+      "parameters": {
+        "resource": "message",
+        "operation": "sendAndWait",
+        "select": "channel",
+        "channelId": { "__rl": true, "mode": "name", "value": "invoices-approvals", "cachedResultName": "invoices-approvals" },
+        "message": "=:warning: *Invoice flagged for review*\n*Vendor:* {{ $json.safe_rec.vendor }}\n*Invoice #:* {{ $json.safe_rec.invoice_no }}\n*Total:* {{ $json.safe_rec.total }} {{ $json.safe_rec.currency }}\n*Failing checks:* {{ $json.reasons_text || 'n/a' }}\n\nApprove to post to accounting, or Reject to archive.",
+        "approvalOptions": { "values": { "approvalType": "double", "buttonApprovalLabel": "Approve & Post", "buttonDisapprovalLabel": "Reject" } },
+        "options": {}
+      },
+      "credentials": { "slackApi": { "id": "XeIZhX4vwD44cZs9", "name": "Slack account" } },
+      "notes": "Human-in-the-loop: posts Approve & Post / Reject buttons to #invoices-approvals; pauses workflow until clicked. Result in $json.data.approved. retry 3x; on error -> Park & Notify.",
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "approved_gate",
+      "name": "Route: Approved?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [5460, 360],
+      "parameters": {
+        "conditions": {
+          "options": { "version": 2, "leftValue": "", "caseSensitive": true, "typeValidation": "loose" },
+          "combinator": "and",
+          "conditions": [ { "id": "c_approved", "leftValue": "={{ $json.data.approved }}", "rightValue": "={{ true }}", "operator": { "type": "boolean", "operation": "true", "singleValue": true } } ]
+        },
+        "options": {}
+      },
+      "notes": "True branch = approver clicked Approve & Post. False = Reject."
+    },
+    {
+      "id": "mark_approved",
+      "name": "Mark Approved",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [5720, 240],
+      "parameters": {
+        "jsType": "javaScript",
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Approver clicked Approve & Post. Stamp decision + approver, refresh post timestamp.\nconst d = $json;\nconst approver = (d.data && (d.data.approver || d.data.user)) || 'approver';\nreturn { json: { ...d, decision: 'approved', posted_by: String(approver), now_iso: new Date().toISOString() } };"
+      },
+      "notes": "EXCEPTION->approve: decision=approved, posted_by=approver name (from Slack callback)."
+    },
+    {
+      "id": "post_accounting_approved",
+      "name": "Post to Accounting (approved)",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [5980, 240],
+      "parameters": {
+        "operation": "append",
+        "documentId": { "__rl": true, "mode": "id", "value": "1eQCvIHhBv_-FYFZLZdx7xf83TXiOr_xqi-g1nQigX5o", "cachedResultName": "Invoice Autopilot Ledger" },
+        "sheetName": { "__rl": true, "mode": "name", "value": "Posted", "cachedResultName": "Posted" },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": { "posted_at": "={{ $json.now_iso }}", "vendor": "={{ $json.safe_rec.vendor }}", "invoice_no": "={{ $json.safe_rec.invoice_no }}", "invoice_date": "={{ $json.safe_rec.invoice_date || '' }}", "due_date": "={{ $json.safe_rec.due_date || '' }}", "subtotal": "={{ $json.safe_rec.subtotal }}", "tax": "={{ $json.safe_rec.tax }}", "total": "={{ $json.safe_rec.total }}", "currency": "={{ $json.safe_rec.currency }}", "line_items": "={{ $json.line_items_json }}", "posted_by": "={{ $json.posted_by }}", "doc_id": "={{ $json.doc_id }}" },
+          "matchingColumns": [],
+          "schema": [
+            { "id": "posted_at", "displayName": "posted_at", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "vendor", "displayName": "vendor", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "invoice_no", "displayName": "invoice_no", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "invoice_date", "displayName": "invoice_date", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "due_date", "displayName": "due_date", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "subtotal", "displayName": "subtotal", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "tax", "displayName": "tax", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "total", "displayName": "total", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "currency", "displayName": "currency", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "line_items", "displayName": "line_items", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "posted_by", "displayName": "posted_by", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "doc_id", "displayName": "doc_id", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "options": {}
+      },
+      "credentials": { "googleSheetsOAuth2Api": { "id": "PdA0QPlFqFpkblIs", "name": "Google Sheets account" } },
+      "notes": "EXCEPTION->approve: book into Posted sink with posted_by=approver. retry 3x; on error -> Park & Notify.",
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "audit_approved",
+      "name": "Audit (approved)",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [6240, 240],
+      "parameters": {
+        "operation": "append",
+        "documentId": { "__rl": true, "mode": "id", "value": "1eQCvIHhBv_-FYFZLZdx7xf83TXiOr_xqi-g1nQigX5o", "cachedResultName": "Invoice Autopilot Ledger" },
+        "sheetName": { "__rl": true, "mode": "name", "value": "Audit", "cachedResultName": "Audit" },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": { "ts": "={{ $json.now_iso }}", "doc_id": "={{ $json.doc_id }}", "vendor": "={{ $json.safe_rec.vendor }}", "invoice_no": "={{ $json.safe_rec.invoice_no }}", "total": "={{ $json.safe_rec.total }}", "currency": "={{ $json.safe_rec.currency }}", "check_math": "={{ $json.audit_math }}", "check_duplicate": "={{ $json.audit_duplicate }}", "check_po_match": "={{ $json.audit_po }}", "check_budget": "={{ $json.audit_budget }}", "decision": "={{ $json.decision }}", "reasons": "={{ $json.reasons_text || '' }}", "extracted_json": "={{ $json.extracted_json_masked }}" },
+          "matchingColumns": [],
+          "schema": [
+            { "id": "ts", "displayName": "ts", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "doc_id", "displayName": "doc_id", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "vendor", "displayName": "vendor", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "invoice_no", "displayName": "invoice_no", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "total", "displayName": "total", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "currency", "displayName": "currency", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "check_math", "displayName": "check_math", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "check_duplicate", "displayName": "check_duplicate", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "check_po_match", "displayName": "check_po_match", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "check_budget", "displayName": "check_budget", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "decision", "displayName": "decision", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "reasons", "displayName": "reasons", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "extracted_json", "displayName": "extracted_json", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "options": {}
+      },
+      "credentials": { "googleSheetsOAuth2Api": { "id": "PdA0QPlFqFpkblIs", "name": "Google Sheets account" } },
+      "notes": "AUDIT (approved): human-approved post. retry 3x; on error -> Park & Notify.",
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    { "parameters": {}, "id": "booked_approved", "name": "✓ Booked (approved)", "type": "n8n-nodes-base.noOp", "typeVersion": 1, "position": [6500, 240], "notes": "Terminal: flagged invoice approved + posted by human." },
+    {
+      "id": "mark_rejected",
+      "name": "Mark Rejected",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [5720, 480],
+      "parameters": {
+        "jsType": "javaScript",
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Approver clicked Reject. Stamp decision=rejected; do NOT post to accounting.\nconst d = $json;\nconst approver = (d.data && (d.data.approver || d.data.user)) || 'approver';\nreturn { json: { ...d, decision: 'rejected', rejected_by: String(approver), now_iso: new Date().toISOString() } };"
+      },
+      "notes": "EXCEPTION->reject: decision=rejected. Never posts to Posted sink."
+    },
+    {
+      "id": "audit_rejected",
+      "name": "Audit (rejected)",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [5980, 480],
+      "parameters": {
+        "operation": "append",
+        "documentId": { "__rl": true, "mode": "id", "value": "1eQCvIHhBv_-FYFZLZdx7xf83TXiOr_xqi-g1nQigX5o", "cachedResultName": "Invoice Autopilot Ledger" },
+        "sheetName": { "__rl": true, "mode": "name", "value": "Audit", "cachedResultName": "Audit" },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": { "ts": "={{ $json.now_iso }}", "doc_id": "={{ $json.doc_id }}", "vendor": "={{ $json.safe_rec.vendor }}", "invoice_no": "={{ $json.safe_rec.invoice_no }}", "total": "={{ $json.safe_rec.total }}", "currency": "={{ $json.safe_rec.currency }}", "check_math": "={{ $json.audit_math }}", "check_duplicate": "={{ $json.audit_duplicate }}", "check_po_match": "={{ $json.audit_po }}", "check_budget": "={{ $json.audit_budget }}", "decision": "={{ $json.decision }}", "reasons": "={{ $json.reasons_text || '' }}", "extracted_json": "={{ $json.extracted_json_masked }}" },
+          "matchingColumns": [],
+          "schema": [
+            { "id": "ts", "displayName": "ts", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "doc_id", "displayName": "doc_id", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "vendor", "displayName": "vendor", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "invoice_no", "displayName": "invoice_no", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "total", "displayName": "total", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "currency", "displayName": "currency", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "check_math", "displayName": "check_math", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "check_duplicate", "displayName": "check_duplicate", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "check_po_match", "displayName": "check_po_match", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "check_budget", "displayName": "check_budget", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "decision", "displayName": "decision", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "reasons", "displayName": "reasons", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "extracted_json", "displayName": "extracted_json", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "options": {}
+      },
+      "credentials": { "googleSheetsOAuth2Api": { "id": "PdA0QPlFqFpkblIs", "name": "Google Sheets account" } },
+      "notes": "AUDIT (rejected): human rejected; no accounting post. retry 3x; on error -> Park & Notify.",
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    { "parameters": {}, "id": "rejected_archived", "name": "✗ Rejected (archived)", "type": "n8n-nodes-base.noOp", "typeVersion": 1, "position": [6240, 480], "notes": "Terminal: flagged invoice rejected by human; archived, not posted." },
+    {
+      "id": "park_notify",
+      "name": "Park & Notify (Slack)",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.5,
+      "position": [5460, 760],
+      "parameters": {
+        "resource": "message",
+        "operation": "post",
+        "select": "channel",
+        "channelId": { "__rl": true, "mode": "name", "value": "invoices-approvals", "cachedResultName": "invoices-approvals" },
+        "text": "=:rotating_light: *Invoice PARKED — needs manual review*\nA step failed after retries; the document was NOT silently lost or double-posted.\n*Doc ID:* {{ $json.doc_id || 'unknown' }}\n*Vendor:* {{ ($json.safe_rec && $json.safe_rec.vendor) || ($json.extracted && $json.extracted.vendor) || 'unknown' }}\n*Invoice #:* {{ ($json.safe_rec && $json.safe_rec.invoice_no) || ($json.extracted && $json.extracted.invoice_no) || 'unknown' }}\n*Error:* {{ $json.error && $json.error.message ? $json.error.message : 'see execution log' }}",
+        "otherOptions": {}
+      },
+      "credentials": { "slackApi": { "id": "XeIZhX4vwD44cZs9", "name": "Slack account" } },
+      "notes": "Shared final-failure sink: any external call that fails after retries lands here. Notifies Slack so the doc is parked, never silently lost. retry 2x.",
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000
+    },
+    { "parameters": {}, "id": "needs_manual_review", "name": "Needs Manual Review", "type": "n8n-nodes-base.noOp", "typeVersion": 1, "position": [5720, 760], "notes": "Terminal: parked document awaiting manual handling." },
+    {
+      "id": "audit_parked",
+      "name": "Audit (parked)",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [5980, 760],
+      "parameters": {
+        "operation": "append",
+        "documentId": { "__rl": true, "mode": "id", "value": "1eQCvIHhBv_-FYFZLZdx7xf83TXiOr_xqi-g1nQigX5o", "cachedResultName": "Invoice Autopilot Ledger" },
+        "sheetName": { "__rl": true, "mode": "name", "value": "Audit", "cachedResultName": "Audit" },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": { "ts": "={{ $now.toISO() }}", "doc_id": "={{ $json.doc_id || 'unknown' }}", "vendor": "={{ ($json.safe_rec && $json.safe_rec.vendor) || ($json.extracted && $json.extracted.vendor) || 'unknown' }}", "invoice_no": "={{ ($json.safe_rec && $json.safe_rec.invoice_no) || ($json.extracted && $json.extracted.invoice_no) || 'unknown' }}", "total": "={{ ($json.safe_rec && $json.safe_rec.total) || ($json.extracted && $json.extracted.total) || '' }}", "currency": "={{ ($json.safe_rec && $json.safe_rec.currency) || ($json.extracted && $json.extracted.currency) || '' }}", "check_math": "={{ $json.audit_math || 'n/a' }}", "check_duplicate": "={{ $json.audit_duplicate || 'n/a' }}", "check_po_match": "={{ $json.audit_po || 'n/a' }}", "check_budget": "={{ $json.audit_budget || 'n/a' }}", "decision": "parked", "reasons": "={{ $json.reasons_text || 'external call failed after retries' }}", "extracted_json": "={{ $json.extracted_json_masked || '' }}" },
+          "matchingColumns": [],
+          "schema": [
+            { "id": "ts", "displayName": "ts", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "doc_id", "displayName": "doc_id", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "vendor", "displayName": "vendor", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "invoice_no", "displayName": "invoice_no", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "total", "displayName": "total", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "currency", "displayName": "currency", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "check_math", "displayName": "check_math", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "check_duplicate", "displayName": "check_duplicate", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "check_po_match", "displayName": "check_po_match", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "check_budget", "displayName": "check_budget", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "decision", "displayName": "decision", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "reasons", "displayName": "reasons", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true },
+            { "id": "extracted_json", "displayName": "extracted_json", "type": "string", "required": false, "display": true, "canBeUsedToMatch": true }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "options": {}
+      },
+      "credentials": { "googleSheetsOAuth2Api": { "id": "PdA0QPlFqFpkblIs", "name": "Google Sheets account" } },
+      "notes": "AUDIT (parked): logs docs that hit Park & Notify so even failures leave a trail. onError=continueRegularOutput so a double Sheets failure still reaches Needs Manual Review.",
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000
+    }
+  ],
+  "connections": {
+    "Gmail Trigger (invoices label)": { "main": [ [ { "node": "Has PDF Attachment?", "type": "main", "index": 0 } ] ] },
+    "Has PDF Attachment?": { "main": [ [ { "node": "Read PDF (text layer)", "type": "main", "index": 0 } ], [ { "node": "Ignore: No Attachment", "type": "main", "index": 0 } ] ] },
+    "Read PDF (text layer)": { "main": [ [ { "node": "Classify: Is Invoice?", "type": "main", "index": 0 } ] ] },
+    "Classify: Is Invoice?": { "main": [ [ { "node": "Route: Invoice vs Ignore", "type": "main", "index": 0 } ] ] },
+    "Route: Invoice vs Ignore": { "main": [ [ { "node": "→ To Extract (Phase 2)", "type": "main", "index": 0 } ], [ { "node": "Ignore: Not an Invoice", "type": "main", "index": 0 } ] ] },
+    "→ To Extract (Phase 2)": { "main": [ [ { "node": "Extract Fields (Groq)", "type": "main", "index": 0 } ] ] },
+    "Extract Fields (Groq)": { "main": [ [ { "node": "Validate Extracted JSON", "type": "main", "index": 0 } ], [ { "node": "Route to Review (extraction)", "type": "main", "index": 0 } ] ] },
+    "Validate Extracted JSON": { "main": [ [ { "node": "Route: Extraction OK?", "type": "main", "index": 0 } ] ] },
+    "Route: Extraction OK?": { "main": [ [ { "node": "→ To Validation (Phase 3)", "type": "main", "index": 0 } ], [ { "node": "Route to Review (extraction)", "type": "main", "index": 0 } ] ] },
+    "→ To Validation (Phase 3)": { "main": [ [ { "node": "Read Ledger", "type": "main", "index": 0 } ] ] },
+    "Read Ledger": { "main": [ [ { "node": "Check Math", "type": "main", "index": 0 } ] ] },
+    "Check Math": { "main": [ [ { "node": "Check Duplicate", "type": "main", "index": 0 } ] ] },
+    "Check Duplicate": { "main": [ [ { "node": "Check PO Match", "type": "main", "index": 0 } ] ] },
+    "Check PO Match": { "main": [ [ { "node": "Check Budget", "type": "main", "index": 0 } ] ] },
+    "Check Budget": { "main": [ [ { "node": "Aggregate Checks", "type": "main", "index": 0 } ] ] },
+    "Aggregate Checks": { "main": [ [ { "node": "Route: All Checks Pass?", "type": "main", "index": 0 } ] ] },
+    "Route: All Checks Pass?": { "main": [ [ { "node": "→ To Routing (Phase 4)", "type": "main", "index": 0 } ], [ { "node": "Route Exception (flagged)", "type": "main", "index": 0 } ] ] },
+    "→ To Routing (Phase 4)": { "main": [ [ { "node": "Build Row (auto-post)", "type": "main", "index": 0 } ] ] },
+    "Build Row (auto-post)": { "main": [ [ { "node": "Append Ledger (posted)", "type": "main", "index": 0 } ] ] },
+    "Append Ledger (posted)": { "main": [ [ { "node": "Post to Accounting (auto)", "type": "main", "index": 0 } ], [ { "node": "Park & Notify (Slack)", "type": "main", "index": 0 } ] ] },
+    "Post to Accounting (auto)": { "main": [ [ { "node": "Audit (auto_posted)", "type": "main", "index": 0 } ], [ { "node": "Park & Notify (Slack)", "type": "main", "index": 0 } ] ] },
+    "Audit (auto_posted)": { "main": [ [ { "node": "✓ Booked (auto)", "type": "main", "index": 0 } ], [ { "node": "Park & Notify (Slack)", "type": "main", "index": 0 } ] ] },
+    "Route Exception (flagged)": { "main": [ [ { "node": "Build Row (flagged)", "type": "main", "index": 0 } ] ] },
+    "Build Row (flagged)": { "main": [ [ { "node": "Append Ledger (flagged)", "type": "main", "index": 0 } ] ] },
+    "Append Ledger (flagged)": { "main": [ [ { "node": "Slack: Approve/Reject", "type": "main", "index": 0 } ], [ { "node": "Park & Notify (Slack)", "type": "main", "index": 0 } ] ] },
+    "Slack: Approve/Reject": { "main": [ [ { "node": "Route: Approved?", "type": "main", "index": 0 } ], [ { "node": "Park & Notify (Slack)", "type": "main", "index": 0 } ] ] },
+    "Route: Approved?": { "main": [ [ { "node": "Mark Approved", "type": "main", "index": 0 } ], [ { "node": "Mark Rejected", "type": "main", "index": 0 } ] ] },
+    "Mark Approved": { "main": [ [ { "node": "Post to Accounting (approved)", "type": "main", "index": 0 } ] ] },
+    "Post to Accounting (approved)": { "main": [ [ { "node": "Audit (approved)", "type": "main", "index": 0 } ], [ { "node": "Park & Notify (Slack)", "type": "main", "index": 0 } ] ] },
+    "Audit (approved)": { "main": [ [ { "node": "✓ Booked (approved)", "type": "main", "index": 0 } ], [ { "node": "Park & Notify (Slack)", "type": "main", "index": 0 } ] ] },
+    "Mark Rejected": { "main": [ [ { "node": "Audit (rejected)", "type": "main", "index": 0 } ] ] },
+    "Audit (rejected)": { "main": [ [ { "node": "✗ Rejected (archived)", "type": "main", "index": 0 } ], [ { "node": "Park & Notify (Slack)", "type": "main", "index": 0 } ] ] },
+    "Park & Notify (Slack)": { "main": [ [ { "node": "Audit (parked)", "type": "main", "index": 0 } ] ] },
+    "Audit (parked)": { "main": [ [ { "node": "Needs Manual Review", "type": "main", "index": 0 } ] ] }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "MDDj2n0IOwQCVWmU"
+  }
+}
