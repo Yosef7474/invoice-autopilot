@@ -1,14 +1,15 @@
+# secrets / env
 .env
 *.local
+credentials.json
+
+# local-only tooling & docs (not tracked)
+.claude/
+.mcp.json
+CLAUDE.md
+docs/
+
+# misc
 node_modules/
 .DS_Store
 /tmp/
-credentials.json
-docs/samples/*.pdf
-docs/samples/*.png
-docs/samples/*.jpg
-docs/
-.mcp.json
-.claude/
-.CLAUDE.md
-.README.md
